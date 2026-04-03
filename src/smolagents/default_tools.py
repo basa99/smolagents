@@ -607,21 +607,23 @@ class WikipediaSearchTool(Tool):
 
 
 class NotionSearchTool(Tool):
-    """Search Notion pages/databases and return a ~100-word summary of the top results.
+    """Search Notion pages/databases and return a single ~100-word summary across the top results.
 
     Requires a Notion integration token with read access to the pages you want to search.
     Set the ``NOTION_API_KEY`` environment variable (or pass ``api_key`` directly).
 
     Args:
+        model: A smolagents ``Model`` instance used to generate the summary.
         api_key (`str`, *optional*): Notion integration token. Falls back to the
             ``NOTION_API_KEY`` environment variable.
         top_k (`int`, default `3`): Number of top search results whose content is
-            fetched and summarised.
+            fetched and combined into the summary.
 
     Examples:
         ```python
-        >>> from smolagents import NotionSearchTool
-        >>> tool = NotionSearchTool()  # reads NOTION_API_KEY from env
+        >>> from smolagents import NotionSearchTool, InferenceClientModel
+        >>> model = InferenceClientModel()
+        >>> tool = NotionSearchTool(model=model)  # reads NOTION_API_KEY from env
         >>> print(tool("Q3 OKRs"))
         ```
     """
@@ -629,7 +631,7 @@ class NotionSearchTool(Tool):
     name = "notion_search"
     description = (
         "Searches your Notion workspace for pages matching the query, reads the top results, "
-        "and returns a concise ~100-word summary of their content."
+        "and returns a single concise ~100-word summary combining all their content."
     )
     inputs = {
         "query": {"type": "string", "description": "The search query to look up in Notion."},
@@ -644,10 +646,11 @@ class NotionSearchTool(Tool):
     _NOTION_VERSION = "2022-06-28"
     _BASE_URL = "https://api.notion.com/v1"
 
-    def __init__(self, api_key: str | None = None, top_k: int = 3):
+    def __init__(self, model, api_key: str | None = None, top_k: int = 3):
         super().__init__()
         import os
 
+        self.model = model
         self.api_key = api_key or os.getenv("NOTION_API_KEY")
         if not self.api_key:
             raise ValueError(
@@ -726,12 +729,21 @@ class NotionSearchTool(Tool):
             return self._extract_text_from_rich_text(title_list)
         return "(untitled)"
 
-    def _summarise(self, text: str) -> str:
-        """Trim text to roughly 100 words."""
-        words = text.split()
-        if len(words) <= 100:
-            return text
-        return " ".join(words[:100]) + " …"
+    def _llm_summarise(self, text: str) -> str:
+        from .models import ChatMessage, MessageRole
+
+        messages = [
+            ChatMessage(
+                role=MessageRole.USER,
+                content=(
+                    "Summarise the following text in exactly one paragraph of approximately 100 words. "
+                    "Return only the summary, no preamble.\n\n"
+                    f"{text}"
+                ),
+            )
+        ]
+        response = self.model(messages)
+        return response.content.strip()
 
     # ------------------------------------------------------------------
     # Tool entry point
@@ -750,15 +762,18 @@ class NotionSearchTool(Tool):
         if not results:
             return f"No Notion pages found for query: '{query}'."
 
-        summaries: list[str] = []
+        all_content: list[str] = []
         for result in results[:k]:
-            title = self._page_title(result)
             page_id = result.get("id", "")
             content = self._extract_page_text(page_id)
-            summary = self._summarise(content) if content.strip() else "(no readable content)"
-            summaries.append(f"**{title}**\n{summary}")
+            if content.strip():
+                all_content.append(content.strip())
 
-        return "\n\n---\n\n".join(summaries)
+        if not all_content:
+            return "Found Notion pages but could not extract any readable content."
+
+        combined = "\n\n".join(all_content)
+        return self._llm_summarise(combined)
 
 
 class SpeechToTextTool(PipelineTool):
