@@ -606,6 +606,161 @@ class WikipediaSearchTool(Tool):
             return f"Error fetching Wikipedia summary: {str(e)}"
 
 
+class NotionSearchTool(Tool):
+    """Search Notion pages/databases and return a ~100-word summary of the top results.
+
+    Requires a Notion integration token with read access to the pages you want to search.
+    Set the ``NOTION_API_KEY`` environment variable (or pass ``api_key`` directly).
+
+    Args:
+        api_key (`str`, *optional*): Notion integration token. Falls back to the
+            ``NOTION_API_KEY`` environment variable.
+        top_k (`int`, default `3`): Number of top search results whose content is
+            fetched and summarised.
+
+    Examples:
+        ```python
+        >>> from smolagents import NotionSearchTool
+        >>> tool = NotionSearchTool()  # reads NOTION_API_KEY from env
+        >>> print(tool("Q3 OKRs"))
+        ```
+    """
+
+    name = "notion_search"
+    description = (
+        "Searches your Notion workspace for pages matching the query, reads the top results, "
+        "and returns a concise ~100-word summary of their content."
+    )
+    inputs = {
+        "query": {"type": "string", "description": "The search query to look up in Notion."},
+        "top_k": {
+            "type": "integer",
+            "description": "Number of top Notion pages to open and summarise (default: 3).",
+            "nullable": True,
+        },
+    }
+    output_type = "string"
+
+    _NOTION_VERSION = "2022-06-28"
+    _BASE_URL = "https://api.notion.com/v1"
+
+    def __init__(self, api_key: str | None = None, top_k: int = 3):
+        super().__init__()
+        import os
+
+        self.api_key = api_key or os.getenv("NOTION_API_KEY")
+        if not self.api_key:
+            raise ValueError(
+                "A Notion API key is required. Pass `api_key=` or set the NOTION_API_KEY environment variable."
+            )
+        self.top_k = top_k
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Notion-Version": self._NOTION_VERSION,
+            "Content-Type": "application/json",
+        }
+
+    def _search(self, query: str, page_size: int) -> list[dict]:
+        import requests
+
+        resp = requests.post(
+            f"{self._BASE_URL}/search",
+            headers=self._headers(),
+            json={"query": query, "page_size": page_size},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json().get("results", [])
+
+    def _get_block_children(self, block_id: str) -> list[dict]:
+        import requests
+
+        resp = requests.get(
+            f"{self._BASE_URL}/blocks/{block_id}/children",
+            headers=self._headers(),
+            params={"page_size": 100},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json().get("results", [])
+
+    def _extract_text_from_rich_text(self, rich_text: list[dict]) -> str:
+        return "".join(rt.get("plain_text", "") for rt in rich_text)
+
+    def _extract_page_text(self, page_id: str) -> str:
+        """Recursively extract plain text from a page's block children."""
+        lines: list[str] = []
+        try:
+            blocks = self._get_block_children(page_id)
+        except Exception:
+            return ""
+
+        for block in blocks:
+            btype = block.get("type", "")
+            block_data = block.get(btype, {})
+            rich_text = block_data.get("rich_text", [])
+            if rich_text:
+                lines.append(self._extract_text_from_rich_text(rich_text))
+            # Recurse into child blocks (e.g. toggle, column, etc.)
+            if block.get("has_children"):
+                lines.append(self._extract_page_text(block["id"]))
+
+        return "\n".join(filter(None, lines))
+
+    def _page_title(self, result: dict) -> str:
+        """Best-effort extraction of a page/database title."""
+        props = result.get("properties", {})
+        for prop in props.values():
+            ptype = prop.get("type")
+            if ptype == "title":
+                return self._extract_text_from_rich_text(prop.get("title", []))
+        # Databases store their title at the top level
+        title_list = result.get("title", [])
+        if title_list:
+            return self._extract_text_from_rich_text(title_list)
+        return "(untitled)"
+
+    def _summarise(self, text: str) -> str:
+        """Trim text to roughly 100 words."""
+        words = text.split()
+        if len(words) <= 100:
+            return text
+        return " ".join(words[:100]) + " …"
+
+    # ------------------------------------------------------------------
+    # Tool entry point
+    # ------------------------------------------------------------------
+
+    def forward(self, query: str, top_k: int | None = None) -> str:
+        import requests
+
+        k = top_k if top_k is not None else self.top_k
+
+        try:
+            results = self._search(query, page_size=k)
+        except requests.exceptions.RequestException as e:
+            return f"Error querying Notion search API: {e}"
+
+        if not results:
+            return f"No Notion pages found for query: '{query}'."
+
+        summaries: list[str] = []
+        for result in results[:k]:
+            title = self._page_title(result)
+            page_id = result.get("id", "")
+            content = self._extract_page_text(page_id)
+            summary = self._summarise(content) if content.strip() else "(no readable content)"
+            summaries.append(f"**{title}**\n{summary}")
+
+        return "\n\n---\n\n".join(summaries)
+
+
 class SpeechToTextTool(PipelineTool):
     default_checkpoint = "openai/whisper-large-v3-turbo"
     description = "This is a tool that transcribes an audio into text. It returns the transcribed text."
@@ -655,6 +810,7 @@ __all__ = [
     "WebSearchTool",
     "DuckDuckGoSearchTool",
     "GoogleSearchTool",
+    "NotionSearchTool",
     "VisitWebpageTool",
     "WikipediaSearchTool",
     "SpeechToTextTool",
