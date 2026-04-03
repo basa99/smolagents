@@ -607,7 +607,7 @@ class WikipediaSearchTool(Tool):
 
 
 class NotionSearchTool(Tool):
-    """Search Notion pages/databases and return a single ~100-word summary across the top results.
+    """Search Notion pages/databases and return a single ~200-word summary across the top results.
 
     Requires a Notion integration token with read access to the pages you want to search.
     Set the ``NOTION_API_KEY`` environment variable (or pass ``api_key`` directly).
@@ -621,17 +621,18 @@ class NotionSearchTool(Tool):
 
     Examples:
         ```python
-        >>> from smolagents import NotionSearchTool, InferenceClientModel
-        >>> model = InferenceClientModel()
-        >>> tool = NotionSearchTool(model=model)  # reads NOTION_API_KEY from env
-        >>> print(tool("Q3 OKRs"))
+            >>>from smolagents import NotionSearchTool, InferenceClientModel, CodeAgent
+            >>>model = InferenceClientModel()
+            >>>tool = NotionSearchTool(model=model)
+            >>>agent = CodeAgent(tools=[tool], model=model, stream_outputs=True)
+            >>>agent.run("Search on notion for pages about python")
         ```
     """
 
     name = "notion_search"
     description = (
         "Searches your Notion workspace for pages matching the query, reads the top results, "
-        "and returns a single concise ~100-word summary combining all their content."
+        "and returns a single concise ~200-word summary combining all their content."
     )
     inputs = {
         "query": {"type": "string", "description": "The search query to look up in Notion."},
