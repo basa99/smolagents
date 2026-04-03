@@ -24,7 +24,11 @@ import numpy as np
 import PIL.Image
 import pytest
 
+import requests
+
 from smolagents.agent_types import _AGENT_TYPE_MAPPING
+from smolagents.default_tools import NotionSearchTool
+from smolagents.models import ChatMessage, MessageRole
 from smolagents.tools import AUTHORIZED_TYPES, Tool, ToolCollection, launch_gradio_demo, tool, validate_tool_arguments
 
 from .utils.markers import require_run_all
@@ -1066,3 +1070,220 @@ def test_validate_tool_arguments_nullable(scenario, type_hint, default, input_va
     else:
         # Should not raise any exception
         validate_tool_arguments(test_tool, input_dict)
+
+
+# ---------------------------------------------------------------------------
+# NotionSearchTool helpers
+# ---------------------------------------------------------------------------
+
+def _make_notion_model(summary: str = "A concise summary.") -> MagicMock:
+    model = MagicMock()
+    model.return_value = ChatMessage(role=MessageRole.ASSISTANT, content=summary)
+    return model
+
+
+def _make_page_result(page_id: str, title: str) -> dict:
+    return {
+        "id": page_id,
+        "object": "page",
+        "properties": {
+            "title": {
+                "type": "title",
+                "title": [{"plain_text": title}],
+            }
+        },
+    }
+
+
+def _make_block(text: str, has_children: bool = False, block_id: str = "child-block") -> dict:
+    return {
+        "id": block_id,
+        "type": "paragraph",
+        "paragraph": {"rich_text": [{"plain_text": text}]},
+        "has_children": has_children,
+    }
+
+
+# ---------------------------------------------------------------------------
+# NotionSearchTool tests
+# ---------------------------------------------------------------------------
+
+class TestNotionSearchToolInit:
+    def test_raises_without_api_key(self, monkeypatch):
+        monkeypatch.delenv("NOTION_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="NOTION_API_KEY"):
+            NotionSearchTool(model=_make_notion_model())
+
+    def test_accepts_explicit_api_key(self):
+        tool = NotionSearchTool(model=_make_notion_model(), api_key="secret_abc")
+        assert tool.api_key == "secret_abc"
+
+    def test_reads_api_key_from_env(self, monkeypatch):
+        monkeypatch.setenv("NOTION_API_KEY", "secret_from_env")
+        tool = NotionSearchTool(model=_make_notion_model())
+        assert tool.api_key == "secret_from_env"
+
+    def test_default_top_k(self):
+        tool = NotionSearchTool(model=_make_notion_model(), api_key="key")
+        assert tool.top_k == 3
+
+    def test_custom_top_k(self):
+        tool = NotionSearchTool(model=_make_notion_model(), api_key="key", top_k=5)
+        assert tool.top_k == 5
+
+
+class TestNotionSearchToolHelpers:
+    def setup_method(self):
+        self.tool = NotionSearchTool(model=_make_notion_model(), api_key="secret_test")
+
+    def test_headers_contain_auth(self):
+        headers = self.tool._headers()
+        assert headers["Authorization"] == "Bearer secret_test"
+        assert headers["Notion-Version"] == NotionSearchTool._NOTION_VERSION
+
+    def test_extract_text_from_rich_text(self):
+        rich_text = [{"plain_text": "Hello "}, {"plain_text": "world"}]
+        assert self.tool._extract_text_from_rich_text(rich_text) == "Hello world"
+
+    def test_extract_text_from_empty_rich_text(self):
+        assert self.tool._extract_text_from_rich_text([]) == ""
+
+    def test_page_title_from_properties(self):
+        result = _make_page_result("page-1", "My Page Title")
+        assert self.tool._page_title(result) == "My Page Title"
+
+    def test_page_title_from_top_level_title(self):
+        result = {
+            "id": "db-1",
+            "object": "database",
+            "properties": {},
+            "title": [{"plain_text": "My Database"}],
+        }
+        assert self.tool._page_title(result) == "My Database"
+
+    def test_page_title_fallback(self):
+        assert self.tool._page_title({"id": "x", "properties": {}}) == "(untitled)"
+
+    def test_extract_page_text_single_block(self):
+        blocks = [_make_block("Hello Notion")]
+        with patch.object(self.tool, "_get_block_children", return_value=blocks):
+            text = self.tool._extract_page_text("page-1")
+        assert text == "Hello Notion"
+
+    def test_extract_page_text_multiple_blocks(self):
+        blocks = [_make_block("Line one"), _make_block("Line two")]
+        with patch.object(self.tool, "_get_block_children", return_value=blocks):
+            text = self.tool._extract_page_text("page-1")
+        assert "Line one" in text
+        assert "Line two" in text
+
+    def test_extract_page_text_skips_empty_blocks(self):
+        blocks = [
+            {"id": "b1", "type": "paragraph", "paragraph": {"rich_text": []}, "has_children": False},
+            _make_block("Non-empty"),
+        ]
+        with patch.object(self.tool, "_get_block_children", return_value=blocks):
+            text = self.tool._extract_page_text("page-1")
+        assert text == "Non-empty"
+
+    def test_extract_page_text_recurses_into_children(self):
+        parent_block = _make_block("Parent text", has_children=True, block_id="parent-block")
+        child_block = _make_block("Child text", block_id="child-block")
+
+        def fake_get_children(block_id):
+            if block_id == "page-1":
+                return [parent_block]
+            if block_id == "parent-block":
+                return [child_block]
+            return []
+
+        with patch.object(self.tool, "_get_block_children", side_effect=fake_get_children):
+            text = self.tool._extract_page_text("page-1")
+        assert "Parent text" in text
+        assert "Child text" in text
+
+    def test_extract_page_text_returns_empty_on_api_error(self):
+        with patch.object(self.tool, "_get_block_children", side_effect=Exception("API error")):
+            text = self.tool._extract_page_text("page-1")
+        assert text == ""
+
+    def test_llm_summarise_calls_model_and_returns_content(self):
+        model = _make_notion_model("This is the summary.")
+        tool = NotionSearchTool(model=model, api_key="key")
+        result = tool._llm_summarise("Some long text")
+        model.assert_called_once()
+        assert result == "This is the summary."
+
+    def test_llm_summarise_strips_whitespace(self):
+        model = _make_notion_model("  summary with spaces  ")
+        tool = NotionSearchTool(model=model, api_key="key")
+        assert tool._llm_summarise("text") == "summary with spaces"
+
+
+class TestNotionSearchToolForward:
+    def setup_method(self):
+        self.model = _make_notion_model("Final summary from LLM.")
+        self.tool = NotionSearchTool(model=self.model, api_key="secret_test", top_k=2)
+
+    def test_returns_no_results_message(self):
+        with patch.object(self.tool, "_search", return_value=[]):
+            result = self.tool.forward("missing topic")
+        assert "No Notion pages found" in result
+        assert "missing topic" in result
+
+    def test_returns_error_on_request_exception(self):
+        with patch.object(self.tool, "_search", side_effect=requests.exceptions.ConnectionError("timeout")):
+            result = self.tool.forward("query")
+        assert "Error querying Notion search API" in result
+
+    def test_returns_message_when_no_content_extracted(self):
+        pages = [_make_page_result("p1", "Empty Page")]
+        with patch.object(self.tool, "_search", return_value=pages), \
+             patch.object(self.tool, "_extract_page_text", return_value="   "):
+            result = self.tool.forward("query")
+        assert "could not extract any readable content" in result
+
+    def test_calls_llm_with_combined_content(self):
+        pages = [
+            _make_page_result("p1", "Page One"),
+            _make_page_result("p2", "Page Two"),
+        ]
+        contents = {"p1": "Content from page one.", "p2": "Content from page two."}
+
+        with patch.object(self.tool, "_search", return_value=pages), \
+             patch.object(self.tool, "_extract_page_text", side_effect=lambda pid: contents[pid]), \
+             patch.object(self.tool, "_llm_summarise", return_value="Summary.") as mock_summarise:
+            result = self.tool.forward("query")
+
+        called_with = mock_summarise.call_args[0][0]
+        assert "Content from page one." in called_with
+        assert "Content from page two." in called_with
+        assert result == "Summary."
+
+    def test_respects_top_k_argument(self):
+        pages = [_make_page_result(f"p{i}", f"Page {i}") for i in range(5)]
+
+        with patch.object(self.tool, "_search", return_value=pages) as mock_search, \
+             patch.object(self.tool, "_extract_page_text", return_value="some content"), \
+             patch.object(self.tool, "_llm_summarise", return_value="ok"):
+            self.tool.forward("query", top_k=2)
+
+        mock_search.assert_called_once_with("query", page_size=2)
+
+    def test_uses_instance_top_k_when_not_provided(self):
+        pages = [_make_page_result(f"p{i}", f"Page {i}") for i in range(5)]
+
+        with patch.object(self.tool, "_search", return_value=pages) as mock_search, \
+             patch.object(self.tool, "_extract_page_text", return_value="content"), \
+             patch.object(self.tool, "_llm_summarise", return_value="ok"):
+            self.tool.forward("query")
+
+        mock_search.assert_called_once_with("query", page_size=2)  # instance top_k=2
+
+    def test_forward_returns_llm_output(self):
+        pages = [_make_page_result("p1", "A Page")]
+        with patch.object(self.tool, "_search", return_value=pages), \
+             patch.object(self.tool, "_extract_page_text", return_value="page content"):
+            result = self.tool.forward("query")
+
+        assert result == "Final summary from LLM."
