@@ -736,7 +736,7 @@ class NotionSearchTool(Tool):
             ChatMessage(
                 role=MessageRole.USER,
                 content=(
-                    "Summarise the following text in exactly one paragraph of approximately 100 words. "
+                    "Summarise the following text in exactly one paragraph of approximately 200 words. "
                     "Return only the summary, no preamble.\n\n"
                     f"{text}"
                 ),
